@@ -115,6 +115,16 @@ if [[ ! -x "$Q4_BUILD_DIR/strata" || "${REBUILD:-0}" == 1 ]]; then
   built=$(find "$Q4_BUILD_DIR" -maxdepth 3 -type f -name strata -perm -u+x | head -1)
   [[ -n $built && $built != "$Q4_BUILD_DIR/strata" ]] && cp "$built" "$Q4_BUILD_DIR/strata"
 fi
+VISION_EXE="$STRATA_DIR/terminal/build-vision/bin/strata-vision"
+if [[ ! -x $VISION_EXE ]]; then
+  # the picture reader: Strata's Qwen4 config reads pictures with it on the CPU (no ROCm needed, about a minute).
+  # register_q4lite.py puts it in the engine package; without it setup turns pictures off.
+  say "Compiling the picture reader (strata-vision, CPU)"; mkdir -p "$STATE_DIR"
+  ( cd "$STRATA_DIR/terminal" &&
+    cmake -G Ninja -S tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release -DSTRATA_VISION_CUDA=OFF -DSTRATA_PORTABLE=OFF &&
+    cmake --build build-vision --target strata-vision -j "$(nproc)" ) >"$STATE_DIR/vision-build.log" 2>&1 ||
+    warn "the picture reader did not compile (log: $STATE_DIR/vision-build.log): Strata runs without pictures"
+fi
 say "Registering the Qwen4 engine with Strata"
 (
   cd "$STRATA_DIR"
@@ -132,7 +142,7 @@ say "Strata setup: download Qwen4-35B-A3B $STRATA_BUILD and prepare it (takes 15
   ./setup.sh --backend hip --build \
     --family qwen4-35b-a3b --model "$STRATA_BUILD" \
     --data-dir "$STRATA_DATA" --context "$CTX" --kv "$STRATA_KV" \
-    --port "$PORT" --effort "$EFFORT" --source "$STRATA_SOURCE" --yes --no-start
+    --port "$PORT" --effort "$EFFORT" --source "$STRATA_SOURCE" --vision yes --yes --no-start
 ) || die "Strata setup failed. The log above says why. The llama.cpp fallback still works: ./run.sh --backend llamacpp"
 
 say "Done. Start the server with ./run.sh, then chat with ./chat (or python3 harness.py)."

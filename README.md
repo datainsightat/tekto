@@ -4,7 +4,8 @@
 
 <p align="center">
   <b>A local coding agent for your terminal.</b><br>
-  One Python file, no dependencies. It reads, edits and runs your code with a model on your own machine, fully offline.
+  One Python file, no dependencies. It reads, edits and runs your code with a model on your own machine. It can search
+  the web, drive a browser and look at images, and goes online only when you allow it.
 </p>
 
 ---
@@ -12,7 +13,7 @@
 **tekto** (from Greek *τέκτων*, "builder") is a terminal coding agent in the spirit of Claude Code and Codex.
 It's built for local models: it talks to any OpenAI-compatible server that supports tool calls, and was developed
 against **Qwen4-35B-A3B** running on [Strata](https://github.com/Niko1221/Strata) and llama.cpp on an AMD Ryzen AI laptop.
-No account, no cloud, no telemetry. Your code never leaves your machine.
+No account, no cloud, no telemetry. Your code stays on your machine; tekto asks before it opens a website (`--offline` turns the internet off).
 
 An example session:
 
@@ -43,6 +44,17 @@ An example session:
 
 - **Real tools, not copy-paste.** The model can read files, make exact edits (shown as coloured diffs), write
   files, run shell commands, search with ripgrep, find files by pattern, and keep a todo list for longer tasks.
+- **Internet.** `web_search` (DuckDuckGo, no key needed; or your own SearXNG), `web_fetch` (pages rendered by
+  headless Chrome with their JavaScript, plus JSON, plain text, PDFs and images), and a **`browser`** tool that drives
+  Chrome: open, click, type, press keys, scroll, go back, read, screenshot. Each browser result lists the page's links,
+  buttons and fields as `[n]`, so even a small model can click by number. It can check the web app you are building
+  (`http://localhost:3000`) or a local HTML file.
+- **Images.** Attach screenshots with `@shot.png`, by dragging a file into the terminal, or with `/paste` from the
+  clipboard. `read_file` shows image files to the model, `web_fetch` image URLs, and the browser's `screenshot` the
+  page. This needs a server that reads images (see [Images](#images)).
+- **Memory.** tekto remembers across sessions: who you are and how you like to work (all projects), plus each
+  project's decisions and quirks. Tell it `# I use pnpm, never npm` and the next session knows. Memories are plain
+  Markdown files you can read and edit.
 - **You stay in control.** tekto asks before every edit and every command, except read-only ones like `ls`,
   `git diff` and `rg`. Answer `y`, `a` (always) or `n`, or type what it should do instead.
 - **Undo.** `/undo` reverts every file change of the last turn.
@@ -109,15 +121,76 @@ tekto --logo                   # the ant
 | `/show-thinking` | stream the model's reasoning |
 | `/temp X` | sampling temperature |
 | `/todos` | show the task list |
+| `/web ask\|auto\|off` | internet: ask per site and search (default), never ask, or off |
+| `/browser show\|hide\|close` | watch the Chrome window while tekto browses, run it hidden, or close it |
+| `/paste [message]` | attach the picture in the clipboard (needs `wl-paste` or `xclip`) |
+| `/memory [show\|forget NAME]` | what tekto remembers about you and this project (`path`, `reload` too) |
+| `/remember TEXT` | have it remember something (same as a line starting with `#`) |
 | `/init` | let the model write `AGENTS.md` for the project |
 | `/status` | model, server, context use |
+| `/setup` | check the configuration against the optimal one (also shown at startup) |
 | `/server stop\|status\|keep` | control the model server |
 | `/logo` | the ant, with a new tagline |
 | `/exit` | quit (or Ctrl-D) |
 
-**Input shortcuts:** `@path/to/file` attaches a file to your message. `!command` runs a shell command yourself and
-adds its output to your next message. `"""` starts and ends a multi-line message. Ctrl-C stops the model or a
+**Input shortcuts:** `@path/to/file` attaches a file to your message (images too). A dragged-in image path becomes a picture. `!command` runs a shell command yourself and
+adds its output to your next message. `# text` asks tekto to remember something. `"""` starts and ends a multi-line message. Ctrl-C stops the model or a
 running command.
+
+### Internet
+
+| `--web` / `/web` | |
+|---|---|
+| `ask` (default) | asks before each new site (`a` = always allow that site) and before searching (`a` = for the session). `localhost` and local files never ask |
+| `auto` | never asks |
+| `off` (`--offline`) | no web tools at all |
+
+Clicking, typing and pressing keys in the browser count as visiting that site, since they can send forms.
+In print mode (`-p`) the web needs `--web auto` or `--yolo`. Chrome runs headless with a fresh, empty profile
+per tekto (none of your logins or cookies) and closes when tekto exits. Without Chrome or Chromium, `web_fetch`
+falls back to plain HTTP and the browser tool is unavailable. Web pages are treated as information, not instructions.
+
+### Images
+
+The model has to run on a server that reads pictures. tekto checks this at start (`sees` in the banner, `/setup`):
+
+- **llama.cpp:** start it with `--mmproj` (with the bundled setup, `VISION=1` in `config.env`, which loads
+  `mmproj-Qwen4-35B-A3B-BF16.gguf`, about 0.9 GB more memory).
+- **Strata:** reads pictures with its own reader, `strata-vision` (on AMD it runs on the CPU, a few seconds per
+  picture). `install.sh` compiles it and puts it into the locally built engine package; without it Strata's setup
+  says "the picture reader program is not in the engine package" and turns pictures off. To add it to an existing
+  install: `./install.sh` again (it keeps what is built and downloaded, but also updates the Strata source), or
+  build `terminal/tools/vision`, run `register_q4lite.py`
+  and Strata's setup with `--vision yes`.
+
+`TEKTO_VISION=1` (or `0`) overrides the check for servers that don't report it.
+
+### Memory
+
+tekto keeps a memory between sessions with a `memory` tool (save, read, search, list, delete). It saves on its own
+when you tell it something worth keeping, correct it, or ask it to remember. It doesn't save code structure, what
+git already records, or secrets; text that looks like a key or password is refused.
+
+| Type | What | Default scope |
+|---|---|---|
+| `user` | who you are, your expertise, how you like answers | global |
+| `feedback` | how you want it to work: corrections and confirmed approaches, with *Why* and *How to apply* | project |
+| `project` | goals, decisions, constraints, dates the code doesn't show | project |
+| `reference` | where things are: URLs, dashboards, tickets, servers | project |
+
+One Markdown file per memory, with a short header (name, description, type, dates):
+
+```
+~/.local/share/tekto/memory/global/                    about you, every project
+~/.local/share/tekto/memory/projects/<project path>/   one project (its git root, so subfolders share it)
+```
+
+Each folder has a `MEMORY.md` index that tekto rewrites after each change. You can edit or delete the files by hand;
+`/memory reload` picks up your changes mid-session. At start, all memories go into the system prompt, whole while
+they total under about 6,000 characters, else as an index the model reads from. The prompt then stays the same
+until `/clear` or compaction, so the server keeps reusing its cache. Memory isn't the same as `AGENTS.md`:
+that file is shared with your team in the repository, while memory is private to you. `--no-memory` or
+`TEKTO_MEMORY=off` turns it off.
 
 ### Permission modes
 
@@ -141,13 +214,19 @@ Read-only commands run without asking: `ls`, `cat`, `head`, `tail`, `wc`, `grep`
 | `--no-think` | answer without thinking (faster) |
 | `--effort low\|high\|xhigh` | thinking effort |
 | `--show-thinking` | stream the reasoning |
+| `--web ask\|auto\|off` / `--offline` | internet access (see above) |
+| `--no-browser` | don't use Chrome (plain HTTP, no browser tool) |
+| `--no-memory` | nothing is remembered or recalled between sessions |
+| `--show-browser` | show the Chrome window while tekto browses |
 | `-C DIR` | work in another folder |
 | `--no-start` | don't start the model server |
 | `--keep-server` | leave the server running after exit (faster next start) |
 | `--server start\|stop\|status\|logs` | control the server and exit |
 
 Environment variables: `TEKTO_URL`, `TEKTO_API_KEY`, `TEKTO_MODE`, `TEKTO_CTX` (context size, when the server
-doesn't report it).
+doesn't report it), `TEKTO_WEB` (ask/auto/off), `TEKTO_BROWSER` (path of a Chrome/Chromium, or `off`),
+`TEKTO_BROWSER_SHOW=1`, `TEKTO_SEARXNG` (URL of a SearXNG instance to search with instead of DuckDuckGo),
+`TEKTO_VISION` (1/0), `TEKTO_MEMORY=off`.
 
 ### Project instructions
 
@@ -161,6 +240,7 @@ Run `/init` and the model explores the project and writes an `AGENTS.md` for you
 |---|---|
 | `~/.local/share/tekto/sessions/` | saved conversations (`tekto -c`) |
 | `~/.local/share/tekto/history` | input history |
+| `~/.local/share/tekto/memory/` | memories (see [Memory](#memory)) |
 | `~/.config/tekto/AGENTS.md` | global instructions (optional) |
 
 ## The model setup
@@ -199,7 +279,10 @@ The scripts never change BIOS or boot settings themselves; `install.sh` only tel
   isn't a frontier model.
 - Tool calling has been tested with Strata and llama.cpp (`--jinja`). Other servers should work if they return
   OpenAI-style `tool_calls`. tekto also parses `<tool_call>` blocks left in the text.
-- Picture input isn't wired up yet.
+- Web search scrapes DuckDuckGo's HTML page, which can ask for a captcha after many searches; set `TEKTO_SEARXNG`
+  for a sturdier setup.
+- The browser handles ordinary pages and forms. It doesn't do file uploads or logins into your own accounts (the
+  profile is empty), and it can't solve captchas.
 - Linux is the tested platform; macOS should work. Windows isn't supported (tekto runs commands through `bash`).
 
 ## Credits

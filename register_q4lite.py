@@ -47,7 +47,11 @@ if final.exists():
 engines.mkdir(parents=True, exist_ok=True)
 staging = Path(tempfile.mkdtemp(prefix=".add-", dir=engines))
 try:
-    files = [exe] + [p for p in build.iterdir() if p.is_file() and re.search(r"\.so(\.\d+)*$", p.name)]
+    # strata-vision: the picture reader (CPU; Strata's Qwen4 config on AMD reads pictures with it). Without it in the
+    # package, setup says "the picture reader program is not in the engine package" and turns pictures off.
+    vision = [p for p in (build / "strata-vision", checkout / "terminal" / "build-vision" / "bin" / "strata-vision")
+              if p.is_file() and os.access(p, os.X_OK)][:1]
+    files = [exe] + vision + [p for p in build.iterdir() if p.is_file() and re.search(r"\.so(\.\d+)*$", p.name)]
     entries = []
     for src in files:
         dst = staging / src.name

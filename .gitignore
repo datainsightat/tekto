@@ -1,0 +1,8 @@
+# Strata checkout and its engine build (install.sh clones and compiles it)
+/strata/
+# downloaded models (~33 GB)
+/strata-data/
+# server pid, log and the clients of the running server
+/.state/
+__pycache__/
+*.pyc

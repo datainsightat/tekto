@@ -67,6 +67,8 @@ An example session:
   context to each prompt, get a desktop notification when tekto waits for you. Hooks written for Claude Code work too.
 - **MCP.** tekto connects to MCP servers (local programs over stdio, or URLs over HTTP) and gives their tools to the
   model. It reads `.mcp.json`, the same file Claude Code uses.
+- **IDE in the browser.** `tekto --ide` opens your project in a local web IDE: file tree, editor (Monaco), search,
+  git diffs, tekto and shells in terminals, and a settings page for everything tekto can be configured with.
 - **Undo.** `/undo` reverts every file change of the last turn.
 - **Guard rails for small models.** The model has to read a file before it can edit it, edits must match exactly,
   and repeated identical tool calls get flagged so it changes approach instead of looping.
@@ -261,6 +263,45 @@ After every step that changed files, tekto checks them and adds what it finds to
 
 `/check off`, `--no-check` or `TEKTO_CHECK=off` turns checks off.
 
+### The IDE
+
+```sh
+cd ~/my-project
+tekto --ide            # opens http://127.0.0.1:8765/?token=… in your browser
+```
+
+The tekto IDE is a local web page served by tekto itself (`tekto_ide.py` and `ide/`, standard library only). It has:
+
+- **Editor:** a file tree with git status, tabs and the Monaco editor (the editor of VS Code). `Ctrl P` goes to a
+  file, `Ctrl Shift F` searches the project (ripgrep), and *Changes* lists what git sees, with diffs against `HEAD`.
+- **tekto next to your code:** tekto runs in a terminal beside the editor, and you can add shells with `+`. When tekto
+  edits a file, the open editor updates within a second and keeps your undo history. If you have unsaved changes,
+  you get *Compare / Keep mine / Load from disk* instead.
+- **From the editor to tekto:** `Ctrl I` asks tekto about the selection by typing it into tekto's prompt, for
+  example `explain this (lines 10-24 of @src/app.py)`. You press Enter. The right-click menu can also mention a
+  file (`@path`).
+- **Settings page** (`Ctrl ,`):
+  - how the tekto terminal starts: permissions, plan mode, thinking effort, internet, memory, checks, hooks, MCP and
+    continuing the last session
+  - the model server: status, start and stop, and the main values of `config.env`
+  - checks, hooks and MCP servers, as forms (global or per project) or as JSON with validation and completion
+  - `AGENTS.md` and memory
+- **Terminals outlive the page:** reload the page and tekto is still there with its recent output. While the IDE is
+  open, the model server stays up even when you restart tekto. When you close the IDE (Ctrl-C), its terminals end
+  and the server stops as usual.
+- **Download on first start:** the IDE downloads Monaco 0.52.2 and xterm.js 6.0.0 once (about 15 MB, from npm,
+  checked against npm's sha512) into `~/.local/share/tekto/ide/`. After that it works offline.
+
+**Security.** The IDE can edit files and run commands, so:
+
+- It listens on `127.0.0.1` only.
+- Every start creates a new secret token, which the printed link carries. It becomes a `SameSite=Strict` cookie.
+- Requests must name this exact host (this blocks DNS rebinding), and changes need the page's own origin and header.
+- It reads and writes only inside the project, tekto's settings (`~/.config/tekto`), its memory and `config.env`.
+- `config.env` values are checked against a pattern, because bash sources that file.
+
+It doesn't run VS Code extensions. For those, use tekto in VS Code's own terminal.
+
 ### Hooks
 
 Hooks are shell commands that run on tekto's events. They go in `~/.config/tekto/settings.json` (all projects) or
@@ -350,6 +391,7 @@ turn them off for one run.
 | `--no-memory` | nothing is remembered or recalled between sessions |
 | `--show-browser` | show the Chrome window while tekto browses |
 | `-C DIR` | work in another folder |
+| `--ide` (`--port N`, `--no-open`) | open the tekto IDE in the browser |
 | `--no-start` | don't start the model server |
 | `--keep-server` | leave the server running after exit (faster next start) |
 | `--server start\|stop\|status\|logs` | control the server and exit |
@@ -377,6 +419,8 @@ Run `/init` and the model explores the project and writes an `AGENTS.md` for you
 | `<project>/.mcp.json` | MCP servers (shared with other tools) |
 | `~/.local/share/tekto/trusted.json` | the projects' hooks and MCP servers you trusted |
 | `~/.local/share/tekto/mcp/` | the MCP servers' logs |
+| `~/.local/share/tekto/ide/` | the IDE's editor and terminal (downloaded once) |
+| `~/.config/tekto/ide.json` | how the IDE starts tekto (Settings → Session) |
 
 ## The model setup
 

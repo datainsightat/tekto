@@ -10,6 +10,7 @@ tools to read, search, edit and run things in your project, asking you before an
   tekto -c                      continue the last session of this folder
   tekto --plan "add OAuth"      plan mode: research, present a plan, change nothing until you approve
   tekto --no-mcp --no-hooks     without MCP servers and hooks (see /mcp and /hooks inside)
+  tekto --ide                   the tekto IDE in your browser: editor, terminals, settings
   tekto --logo                  show the logo
   tekto --server stop|status|logs   control the model server (tekto starts it when needed and stops it on exit)
   tekto --keep-server        leave the server running after exit (faster next start)
@@ -48,7 +49,7 @@ try:
 except ImportError:  # pragma: no cover
     readline = None
 
-VERSION = "1.3"
+VERSION = "1.4"
 APP = "tekto"
 DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / APP
 HOME_DIR = Path(__file__).resolve().parent          # the qwen4-strata folder (tekto.py, run.sh, config.env)
@@ -257,7 +258,12 @@ class Spinner:
         i = 0
         while not self._stop.wait(0.1):
             el = int(time.time() - self.t0)
-            w(f"\r\033[K{ACC}{self.FRAMES[i % 10]} {self.label}…{R} {GRY}{el}s{self.extra} · ctrl-c to stop{R}")
+            room = cols() - 1                    # one line, or a narrow terminal fills up with spinner lines
+            label, tail = cut(f"{self.FRAMES[i % 10]} {self.label}…", room), f" {el}s{self.extra} · ctrl-c to stop"
+            if len(label) + len(tail) > room:
+                tail = f" {el}s{self.extra}"
+            tail = tail[:max(0, room - len(label))]
+            w(f"\r\033[K{ACC}{label}{R}{GRY}{tail}{R}")
             i += 1
 
     def stop(self):
@@ -3911,6 +3917,9 @@ def main():
     ap.add_argument("--show-browser", action="store_true", help="show the Chrome window while tekto browses")
     ap.add_argument("-C", "--cd", help="work in this folder")
     ap.add_argument("--logo", action="store_true", help="print the logo and exit")
+    ap.add_argument("--ide", action="store_true", help="open the tekto IDE in the browser (editor, terminals, settings)")
+    ap.add_argument("--port", type=int, default=8765, help="--ide: the port (default 8765)")
+    ap.add_argument("--no-open", action="store_true", help="--ide: don't open the browser, just print the link")
     a = ap.parse_args()
 
     if a.logo:
@@ -3920,6 +3929,11 @@ def main():
         sys.exit(server_command(a.server))
     if a.cd:
         os.chdir(a.cd)
+    if a.ide:
+        sys.path.insert(0, str(HOME_DIR))
+        import tekto_ide
+        tekto_ide.run(Path.cwd(), a.port, not a.no_open)
+        return
     global KEEP_SERVER
     KEEP_SERVER = a.keep_server
     srv = Server(a.url, a.api_key)

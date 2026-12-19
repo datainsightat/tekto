@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>tekto IDE</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23a78bfa'/%3E%3Cpath d='M4 4h8v2H9v7H7V6H4z' fill='%2316161c'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/vendor/xterm/xterm.css">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="app" class="term-right">
+  <header id="top">
+    <div class="brand"><span class="mark">T</span>tekto</div>
+    <div class="crumb"><span id="proj"></span><span id="branch" class="pill" hidden></span></div>
+    <button id="quick" class="ghost wide" title="Go to file (Ctrl+P)">Go to file…<kbd>Ctrl P</kbd></button>
+    <div class="spacer"></div>
+    <span id="srv" class="pill" title="The model server"><i class="dot"></i><span>model server</span></span>
+    <button id="btn-layout" class="ghost icon" title="Terminal on the right / at the bottom">⇆</button>
+    <button id="btn-settings" class="ghost" title="Settings (Ctrl+,)">Settings</button>
+  </header>
+
+  <nav id="activity">
+    <button data-panel="files" class="on" title="Files">
+      <svg viewBox="0 0 24 24"><path d="M4 4h6l2 2h8v13H4z"/></svg></button>
+    <button data-panel="search" title="Search (Ctrl+Shift+F)">
+      <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></svg></button>
+    <button data-panel="changes" title="Changes (git)">
+      <svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M18 11.5c0 4-6 3-11 5"/></svg>
+      <b id="changes-count" hidden></b></button>
+  </nav>
+
+  <aside id="side">
+    <section id="panel-files" class="panel">
+      <div class="panel-head"><span>Files</span>
+        <span class="tools">
+          <button class="ghost icon" data-act="new-file" title="New file">+</button>
+          <button class="ghost icon" data-act="new-folder" title="New folder">⊞</button>
+          <button class="ghost icon" data-act="refresh" title="Refresh">↻</button>
+        </span></div>
+      <div id="tree" class="tree" tabindex="0"></div>
+    </section>
+    <section id="panel-search" class="panel" hidden>
+      <div class="panel-head"><span>Search</span></div>
+      <div class="search-box">
+        <input id="q" placeholder="Search the project" spellcheck="false">
+        <label title="Regular expression"><input type="checkbox" id="q-regex">.*</label>
+        <label title="Match case"><input type="checkbox" id="q-case">Aa</label>
+      </div>
+      <div id="search-results" class="results"></div>
+    </section>
+    <section id="panel-changes" class="panel" hidden>
+      <div class="panel-head"><span>Changes</span>
+        <span class="tools"><button class="ghost icon" data-act="refresh-git" title="Refresh">↻</button></span></div>
+      <div id="changes" class="results"></div>
+    </section>
+  </aside>
+  <div class="split" id="split-side"></div>
+
+  <main id="center">
+    <div id="tabs"></div>
+    <div id="banner" hidden></div>
+    <div id="editor-host">
+      <div id="editor"></div>
+      <div id="diff" hidden></div>
+      <div id="settings" hidden></div>
+      <div id="welcome">
+        <div class="welcome-inner">
+          <div class="big-mark">T</div>
+          <h1>tekto</h1>
+          <p>Open a file on the left, or ask tekto in the terminal.</p>
+          <ul class="keys">
+            <li><kbd>Ctrl P</kbd> go to file</li>
+            <li><kbd>Ctrl S</kbd> save</li>
+            <li><kbd>Ctrl Shift F</kbd> search</li>
+            <li><kbd>Ctrl I</kbd> ask tekto about the selection</li>
+            <li><kbd>Ctrl `</kbd> jump to the terminal</li>
+            <li><kbd>Ctrl ,</kbd> settings</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </main>
+  <div class="split" id="split-term"></div>
+
+  <section id="termpane">
+    <div id="termtabs"></div>
+    <div id="terms"></div>
+  </section>
+
+  <footer id="status">
+    <span id="st-msg"></span>
+    <span class="spacer"></span>
+    <span id="st-pos"></span>
+    <span id="st-lang"></span>
+    <span id="st-argv" title="How the tekto terminal starts (Settings → Session)"></span>
+  </footer>
+</div>
+
+<div id="palette" hidden>
+  <input id="palette-input" spellcheck="false" placeholder="Go to file">
+  <div id="palette-list"></div>
+</div>
+<div id="menu" hidden></div>
+<div id="dialog" hidden></div>
+
+<!-- xterm before Monaco's AMD loader: with a loader present xterm would register as an AMD module -->
+<script src="/vendor/xterm/xterm.js"></script>
+<script src="/vendor/xterm/addon-fit.js"></script>
+<script src="/vendor/monaco/vs/loader.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

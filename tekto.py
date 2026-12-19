@@ -9,6 +9,7 @@ tools to read, search, edit and run things in your project, asking you before an
   tekto -p "summarize README"   print mode: answer once, no questions asked (writes/commands denied unless --yolo)
   tekto -c                      continue the last session of this folder
   tekto --plan "add OAuth"      plan mode: research, present a plan, change nothing until you approve
+  tekto --no-mcp --no-hooks     without MCP servers and hooks (see /mcp and /hooks inside)
   tekto --logo                  show the logo
   tekto --server stop|status|logs   control the model server (tekto starts it when needed and stops it on exit)
   tekto --keep-server        leave the server running after exit (faster next start)
@@ -47,7 +48,7 @@ try:
 except ImportError:  # pragma: no cover
     readline = None
 
-VERSION = "1.2"
+VERSION = "1.3"
 APP = "tekto"
 DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / APP
 HOME_DIR = Path(__file__).resolve().parent          # the qwen4-strata folder (tekto.py, run.sh, config.env)
@@ -1736,6 +1737,9 @@ def show_diff(name: str, old: str | None, new: str, max_lines: int = 60) -> str:
 
 def call_label(name: str, args: dict) -> tuple[str, str]:
     """How a tool call is shown: (label, argument), e.g. ("Read", "src/app.py")."""
+    if name.startswith("mcp__") and name.count("__") >= 2:
+        _, srv, tool = name.split("__", 2)
+        return f"{srv}:{tool}", ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items())
     label = {"read_file": "Read", "edit_file": "Update", "write_file": "Write", "bash": "Bash", "grep": "Search",
              "glob": "Glob", "todo_write": "Todos", "web_search": "Web search", "web_fetch": "Fetch",
              "browser": "Browser", "memory": "Memory", "task": "Task", "present_plan": "Plan"}.get(name, name)
@@ -2000,6 +2004,359 @@ def project_notes(cwd: Path) -> str:
     return "\n# Project instructions (follow them)\n" + "\n\n".join(f"## {f}\n{t}" for f, t in reversed(found))
 
 
+# ════════════════════════════════════════════════════════════════════════ settings, trust, hooks, MCP
+TRUST_FILE = DATA / "trusted.json"
+
+
+def settings_files(cwd: Path) -> list[tuple[Path, dict, bool]]:
+    """(file, its JSON, from the project?) for ~/.config/tekto/settings.json, <project>/.tekto/settings.json and
+    <project>/.mcp.json (the same file Claude Code and other agents read)."""
+    root = project_root(cwd)
+    out = []
+    for f, proj in ((CONF / "settings.json", False), (root / ".tekto" / "settings.json", True), (root / ".mcp.json", True)):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict):
+            out.append((f, d, proj))
+    return out
+
+
+def item_hash(kind: str, item) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps([kind, item], sort_keys=True).encode()).hexdigest()[:24]
+
+
+def trusted_hashes(root: Path) -> set[str]:
+    try:
+        return set(json.loads(TRUST_FILE.read_text()).get(str(root), []))
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
+def add_trust(root: Path, hashes: set[str]):
+    try:
+        d = json.loads(TRUST_FILE.read_text())
+    except (OSError, ValueError):
+        d = {}
+    d[str(root)] = sorted(set(d.get(str(root), [])) | hashes)
+    TRUST_FILE.parent.mkdir(parents=True, exist_ok=True)
+    TRUST_FILE.write_text(json.dumps(d, indent=1))
+
+
+def expand_env(v):
+    """${VAR} and ${VAR:-default} in MCP settings (keys and tokens stay out of the file)."""
+    if isinstance(v, str):
+        return re.sub(r"\$\{(\w+)(?::-([^}]*))?\}", lambda m: os.environ.get(m.group(1), m.group(2) or ""), v)
+    if isinstance(v, list):
+        return [expand_env(x) for x in v]
+    if isinstance(v, dict):
+        return {k: expand_env(x) for k, x in v.items()}
+    return v
+
+
+# ---------------------------------------------------------------- hooks
+HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "Notification", "SessionEnd")
+HOOK_TIMEOUT = 60
+CC_NAMES = {"bash": "Bash", "read_file": "Read", "edit_file": "Edit", "write_file": "Write", "grep": "Grep",
+            "glob": "Glob", "web_fetch": "WebFetch", "web_search": "WebSearch", "task": "Task",
+            "todo_write": "TodoWrite", "present_plan": "ExitPlanMode"}   # so Claude Code matchers work too
+
+
+def parse_hooks(d: dict, source: Path) -> list[dict]:
+    """{"hooks": {"PreToolUse": [{"matcher": "bash", "command": "..."}]}}; Claude Code's nested form
+    [{"matcher": "Bash", "hooks": [{"type": "command", "command": "..."}]}] works as well."""
+    out = []
+    hooks = d.get("hooks")
+    if not isinstance(hooks, dict):
+        return out
+    for ev, entries in hooks.items():
+        if ev not in HOOK_EVENTS or not isinstance(entries, list):
+            continue
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            inner = e.get("hooks") if isinstance(e.get("hooks"), list) else [e]
+            for h in inner:
+                if isinstance(h, dict) and str(h.get("command") or "").strip() and h.get("type", "command") == "command":
+                    out.append({"event": ev, "matcher": str(e.get("matcher") or ""), "command": str(h["command"]),
+                                "timeout": int(h.get("timeout") or HOOK_TIMEOUT), "from": source})
+    return out
+
+
+def hook_matches(h: dict, tool: str) -> bool:
+    m = h["matcher"]
+    if m in ("", "*") or not tool:
+        return True
+    try:
+        return any(re.fullmatch(m, n) for n in (tool, CC_NAMES.get(tool, tool)))
+    except re.error:
+        return m == tool
+
+
+# ---------------------------------------------------------------- MCP client
+MCP_PROTOCOL = "2025-06-18"
+MCP_TIMEOUT = 300             # seconds for one tool call (per server: "timeout")
+MCP_DESC = 800                # longest tool description sent to the model: context is precious
+
+
+def mcp_safe(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", s)
+
+
+class McpServer:
+    """One MCP server: a local program (stdio, newline-delimited JSON-RPC) or a URL (streamable HTTP)."""
+
+    def __init__(self, name: str, conf: dict, source: Path, cwd: Path):
+        self.name, self.conf, self.source, self.cwd = name, expand_env(conf), source, cwd
+        self.url = self.conf.get("url") if self.conf.get("type", "stdio") != "stdio" or self.conf.get("url") else None
+        self.tools: list[dict] = []
+        self.state, self.error = "not started", ""
+        self.proc: subprocess.Popen | None = None
+        self.cv = threading.Condition()
+        self.replies: dict[int, dict] = {}
+        self.next_id = 0
+        self.session = ""                         # Mcp-Session-Id (HTTP)
+        self.log = DATA / "mcp" / f"{mcp_safe(name)}.log"
+
+    # ---- life cycle
+    def start(self):
+        self.state = "starting"
+        try:
+            if not self.url:
+                cmd = self.conf.get("command")
+                if not cmd:
+                    raise RuntimeError("no command or url in its settings")
+                self.log.parent.mkdir(parents=True, exist_ok=True)
+                err = open(self.log, "ab")
+                env = {**os.environ, **{k: str(v) for k, v in (self.conf.get("env") or {}).items()}}
+                self.proc = subprocess.Popen([cmd, *[str(a) for a in self.conf.get("args") or []]], cwd=self.cwd,
+                                             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                                             start_new_session=True)   # Ctrl-C in tekto must not reach it
+                err.close()
+                threading.Thread(target=self._reader, daemon=True).start()
+            init = self.request("initialize", {"protocolVersion": MCP_PROTOCOL, "capabilities": {"roots": {}},
+                                               "clientInfo": {"name": APP, "version": VERSION}}, timeout=60)
+            self.info = init.get("serverInfo") or {}
+            self.notify("notifications/initialized")
+            tools, cursor = [], None
+            for _ in range(50):
+                r = self.request("tools/list", {"cursor": cursor} if cursor else {}, timeout=60)
+                tools += [t for t in r.get("tools") or [] if isinstance(t, dict) and t.get("name")]
+                cursor = r.get("nextCursor")
+                if not cursor:
+                    break
+            only = self.conf.get("tools")                 # optional allow-list: fewer tools, less context
+            if isinstance(only, list):
+                tools = [t for t in tools if t["name"] in only]
+            self.tools = tools
+            self.state = "ready"
+        except Exception as e:  # a broken server must not break tekto
+            self.state, self.error = "failed", str(e) or type(e).__name__
+            self.stop()
+
+    def stop(self):
+        p, self.proc = self.proc, None
+        if p and p.poll() is None:
+            try:
+                p.stdin.close()
+                p.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                    p.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+        with self.cv:
+            self.cv.notify_all()
+
+    # ---- stdio
+    def _send(self, msg: dict):
+        if not self.proc or self.proc.poll() is not None:
+            raise RuntimeError(f"the server is not running (log: {self.log})")
+        self.proc.stdin.write(json.dumps(msg).encode() + b"\n")
+        self.proc.stdin.flush()
+
+    def _reader(self):
+        p = self.proc
+        for raw in p.stdout:
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue                                  # servers sometimes print logs to stdout
+            self._handle(msg)
+        with self.cv:
+            if self.state == "ready":
+                self.state, self.error = "failed", f"the server exited (log: {self.log})"
+            self.cv.notify_all()
+
+    def _handle(self, msg):
+        if isinstance(msg, list):
+            for m in msg:
+                self._handle(m)
+            return
+        if not isinstance(msg, dict):
+            return
+        if "id" in msg and ("result" in msg or "error" in msg) and "method" not in msg:
+            with self.cv:
+                self.replies[msg["id"]] = msg
+                self.cv.notify_all()
+        elif "id" in msg and "method" in msg:            # the server asks us something
+            if msg["method"] == "ping":
+                reply = {"jsonrpc": "2.0", "id": msg["id"], "result": {}}
+            elif msg["method"] == "roots/list":
+                reply = {"jsonrpc": "2.0", "id": msg["id"], "result": {"roots": [
+                    {"uri": project_root(self.cwd).as_uri(), "name": project_root(self.cwd).name}]}}
+            else:
+                reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "not supported by tekto"}}
+            try:
+                if not self.url:
+                    self._send(reply)
+            except (OSError, RuntimeError):
+                pass
+
+    # ---- HTTP
+    def _post(self, msg: dict, timeout: float) -> dict | None:
+        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+             **{k: str(v) for k, v in (self.conf.get("headers") or {}).items()}}
+        if self.session:
+            h["Mcp-Session-Id"] = self.session
+        if msg.get("method") != "initialize":
+            h["MCP-Protocol-Version"] = MCP_PROTOCOL
+        req = urllib.request.Request(self.url, json.dumps(msg).encode(), h, method="POST")
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
+        with resp:
+            self.session = resp.headers.get("Mcp-Session-Id") or self.session
+            if "id" not in msg or resp.status == 202:
+                return None
+            if "text/event-stream" in (resp.headers.get("Content-Type") or ""):
+                data = []
+                for raw in resp:
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    if line.startswith("data:"):
+                        data.append(line[5:].lstrip())
+                    elif not line and data:
+                        try:
+                            m = json.loads("\n".join(data))
+                        except ValueError:
+                            m = None
+                        data = []
+                        if isinstance(m, dict) and m.get("id") == msg["id"] and "method" not in m:
+                            return m
+                raise RuntimeError("the server closed the stream without an answer")
+            return json.loads(resp.read() or b"{}")
+
+    # ---- JSON-RPC
+    def notify(self, method: str, params: dict | None = None):
+        msg = {"jsonrpc": "2.0", "method": method, **({"params": params} if params else {})}
+        if self.url:
+            self._post(msg, 30)
+        else:
+            self._send(msg)
+
+    def request(self, method: str, params: dict, timeout: float = MCP_TIMEOUT) -> dict:
+        with self.cv:
+            self.next_id += 1
+            rid = self.next_id
+        msg = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+        if self.url:
+            reply = self._post(msg, timeout) or {}
+        else:
+            self._send(msg)
+            deadline = time.time() + timeout
+            try:
+                with self.cv:
+                    while rid not in self.replies:
+                        if not self.proc or self.proc.poll() is not None:
+                            raise RuntimeError(f"the server exited (log: {self.log})")
+                        left = deadline - time.time()
+                        if left <= 0:
+                            raise RuntimeError(f"no answer after {timeout:.0f}s")
+                        self.cv.wait(min(left, 0.5))
+                    reply = self.replies.pop(rid)
+            except KeyboardInterrupt:
+                try:
+                    self.notify("notifications/cancelled", {"requestId": rid, "reason": "the user pressed Ctrl-C"})
+                except (OSError, RuntimeError):
+                    pass
+                raise
+        if "error" in reply:
+            e = reply["error"] or {}
+            raise RuntimeError(f"{e.get('message', 'error')} (code {e.get('code')})")
+        return reply.get("result") or {}
+
+    def call(self, tool: str, args: dict) -> dict:
+        if self.state != "ready":
+            raise RuntimeError(f"MCP server {self.name} is {self.state}: {self.error}")
+        return self.request("tools/call", {"name": tool, "arguments": args},
+                            timeout=float(self.conf.get("timeout") or MCP_TIMEOUT))
+
+
+class Mcp:
+    """The configured MCP servers. They start in the background at launch; their tools are fixed once the first
+    model call needs them, so the prompt (and the server's cache) stays the same for the whole session."""
+
+    def __init__(self, servers: list[McpServer]):
+        self.servers = servers
+        self.threads: list[threading.Thread] = []
+        self._schemas: list[dict] | None = None
+        self.by_name: dict[str, tuple[McpServer, dict]] = {}
+
+    def start_all(self):
+        for s in self.servers:
+            t = threading.Thread(target=s.start, daemon=True)
+            t.start()
+            self.threads.append(t)
+
+    def wait(self, timeout: float = 45):
+        if self._schemas is not None:
+            return
+        if any(t.is_alive() for t in self.threads):
+            sp = Spinner("Starting MCP servers").start()
+            deadline = time.time() + timeout
+            try:
+                for t in self.threads:
+                    t.join(max(0, deadline - time.time()))
+            finally:
+                sp.stop()
+        schemas = []
+        for s in self.servers:
+            if s.state == "starting":
+                s.state, s.error = "failed", f"did not start within {timeout:.0f}s"
+            if s.state != "ready":
+                w(f"  {YEL}⎿  MCP server {s.name} failed: {short(s.error, cols() - 30)}{R}\n")
+                continue
+            for t in s.tools:
+                full = f"mcp__{mcp_safe(s.name)}__{mcp_safe(t['name'])}"[:64]
+                params = {k: v for k, v in (t.get("inputSchema") or {}).items() if k != "$schema"}
+                params.setdefault("type", "object")
+                params.setdefault("properties", {})
+                desc = re.sub(r"\s+", " ", str(t.get("description") or t.get("title") or t["name"])).strip()
+                self.by_name[full] = (s, t)
+                schemas.append({"type": "function", "function": {
+                    "name": full, "description": f"[MCP {s.name}] " + cut(desc, MCP_DESC), "parameters": params}})
+        self._schemas = schemas
+
+    def schemas(self, read_only: bool = False) -> list[dict]:
+        self.wait()
+        return [s for s in self._schemas if not read_only or mcp_read_only(self.by_name[s["function"]["name"]][1])]
+
+    def stop_all(self):
+        for s in self.servers:
+            s.stop()
+
+
+def mcp_read_only(tool: dict) -> bool:
+    return (tool.get("annotations") or {}).get("readOnlyHint") is True
+
+
 # ════════════════════════════════════════════════════════════════════════ checks after edits
 CHECK_TIMEOUT = 60
 CHECK_LINES = 40              # problems shown to the model per check
@@ -2044,12 +2401,8 @@ def load_checks(cwd: Path) -> list[dict]:
     {"checks": [{"files": "*.py", "run": "ruff check {file}"}, {"files": "*.ts", "run": "npx tsc --noEmit", "timeout": 120}]}
     {file} is the changed file; without it the command checks the whole project, once per step."""
     out = []
-    for f in (CONF / "settings.json", project_root(cwd) / ".tekto" / "settings.json"):
-        try:
-            d = json.loads(f.read_text())
-        except (OSError, ValueError):
-            continue
-        for c in (d.get("checks") or []) if isinstance(d, dict) else []:
+    for f, d, _ in settings_files(cwd):
+        for c in d.get("checks") or []:
             if isinstance(c, dict) and str(c.get("run") or "").strip():
                 files = c.get("files") or "*"
                 out.append({"files": [files] if isinstance(files, str) else [str(x) for x in files],
@@ -2106,6 +2459,10 @@ class Agent:
         self.check_base: dict[str, set[str]] = {}  # per turn: check command -> its problems before the first edit
         self.changed: dict[str, str | None] = {}   # per step: changed file -> its syntax error before the change
         self.checks_refused: set[str] = set()      # check commands the user said no to
+        self.hooks: list[dict] = []                # from settings (setup_extensions)
+        self.mcp: Mcp | None = None                # MCP servers and their tools
+        self.allowed_mcp: set[str] = set()         # "always" answers: server/tool
+        self.preapproved = False                   # a PreToolUse hook said "allow" for the current call
 
     def busy_label(self) -> str:
         return "Thinking" if self.think else "Working"
@@ -2133,6 +2490,16 @@ class Agent:
         """Read the memories into the system prompt: at the start, after /clear and after compacting. In between the
         prompt stays the same (the server reuses its cache); what was saved meanwhile is in the conversation anyway."""
         self.memory_text = self.memory.prompt() if self.memory else ""
+
+    def extra_schemas(self) -> list[dict]:
+        """The MCP servers' tools (fixed for the session)."""
+        return self.mcp.schemas() if self.mcp else []
+
+    def mcp_tool(self, name: str) -> tuple[McpServer, dict] | None:
+        if not self.mcp or not name.startswith("mcp__"):
+            return None
+        self.mcp.wait()
+        return self.mcp.by_name.get(name)
 
     def tool_names(self) -> set[str]:
         names = {t[0] for t in TOOL_SPECS}
@@ -2207,7 +2574,8 @@ class Agent:
                 m = {**m, "content": text_of(m["content"])}
             msgs.append(m)
         used = self.prompt_tokens or estimate(msgs)
-        body = {"model": self.srv.model, "messages": msgs, "tools": tool_schema(self.tool_names()), "tool_choice": "auto",
+        body = {"model": self.srv.model, "messages": msgs, "tools": tool_schema(self.tool_names()) + self.extra_schemas(),
+                "tool_choice": "auto",
                 "stream": True, "stream_options": {"include_usage": True},
                 "max_tokens": max(1024, min(16384, self.srv.n_ctx - used - 512)),
                 "chat_template_kwargs": {"enable_thinking": self.think}, **self.sampling()}
@@ -2227,8 +2595,11 @@ class Agent:
     def ui_result(self, text):
         w(f"  {GRY}⎿  {text}{R}\n")
 
-    def permit(self, kind: str, what: str) -> tuple[bool, str]:
-        """kind: edit, bash or web (what = a URL, or "search: <query>")."""
+    def permit(self, kind: str, what: str, detail: str = "") -> tuple[bool, str]:
+        """kind: edit, bash, mcp (what = server/tool, detail = its arguments) or web (what = a URL, or
+        "search: <query>")."""
+        if self.preapproved:                             # a PreToolUse hook allowed this call
+            return True, ""
         search = kind == "web" and what.startswith("search: ")
         host = "" if kind != "web" or search else (urllib.parse.urlsplit(what).hostname or "")
         if kind == "web":
@@ -2237,6 +2608,9 @@ class Agent:
             if self.web == "auto" or self.mode == "yolo" or (search and self.allow_search) or host in self.allowed_hosts \
                     or host in ("localhost", "127.0.0.1", "::1") or what.startswith("file:"):
                 return True, ""                          # (local pages send nothing anywhere)
+        elif kind == "mcp":
+            if not self.plan and (self.mode == "yolo" or what in self.allowed_mcp):
+                return True, ""
         elif self.plan and kind == "bash":
             pass                                         # plan mode: every command that may change something asks
         elif self.mode == "yolo" or (kind == "edit" and self.mode == "accept-edits"):
@@ -2249,15 +2623,18 @@ class Agent:
             return False, "Denied: tekto runs in print mode without --yolo, so this action is not allowed. Say what you would do instead."
         first = what.split()[0] if what.split() else what
         always = {"bash": f"always allow `{first}` commands", "edit": "accept all edits this session",
+                  "mcp": f"always allow {what} this session",
                   "web": "allow web searches this session" if search else f"always allow {host}"}[kind]
         title = {"bash": "Run this command" + (" in plan mode" if self.plan else ""), "edit": what,
+                 "mcp": f"Use {what}" + (" in plan mode" if self.plan else ""),
                  "web": f"Search the web for “{short(what[8:], cols() - 30)}”" if search else
                  f"Open {short(what, cols() - 12)}"}[kind]
         w(f"  {YEL}╭─ {title}?{R}\n")
-        if kind == "bash":
-            for l in what.splitlines()[:12]:
-                w(f"  {YEL}│{R} {CYA}{l}{R}\n")
+        if kind == "bash" or detail:
+            for l in (detail or what).splitlines()[:12]:
+                w(f"  {YEL}│{R} {CYA}{cut(l, cols() - 6)}{R}\n")
         w(f"  {YEL}╰─{R} {B}y{R} yes   {B}a{R} {always}   {B}n{R} no   {GRY}(or type what to do instead){R}\n")
+        self.hook("Notification", message=f"tekto needs your permission: {short(title, 200)}")
         try:
             ans = input(f"  {YEL}›{R} ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -2268,6 +2645,8 @@ class Agent:
         if ans.lower() in ("a", "always"):
             if kind == "bash":
                 self.allowed_cmds.add(first)
+            elif kind == "mcp":
+                self.allowed_mcp.add(what)
             elif search:
                 self.allow_search = True
             elif kind == "web":
@@ -2308,6 +2687,7 @@ class Agent:
             return "The plan was shown to the user (print mode). Stop here."
         w(f"  {ACC}╰─{R} {B}y{R} approve and start   {B}a{R} approve, accept all edits   {B}n{R} keep planning   "
           f"{GRY}(or type what to change){R}\n")
+        self.hook("Notification", message="tekto has a plan for you to approve")
         try:
             ans = input(f"  {ACC}›{R} ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -2550,27 +2930,140 @@ class Agent:
             return f"Error: the arguments of {name} are not valid JSON. Send a JSON object."
         self.ui_call(name, args)
         names = self.tool_names()
+        mcp = self.mcp_tool(name)
         fn = getattr(self.tools, name, None) if name in names else None
-        if not fn:
+        if not fn and not mcp:
             self.ui_result(f"{RED}unknown tool{R}")
-            return f"Error: no tool named {name}. Available: {', '.join(sorted(names))}."
+            avail = sorted(names) + [s["function"]["name"] for s in self.extra_schemas()]
+            return f"Error: no tool named {name}. Available: {', '.join(avail)}."
         if self.plan and name in EDIT_TOOLS:
             self.ui_result(f"{YEL}plan mode: no changes yet{R}")
             return ("Error: plan mode is on, so files can't be changed yet. Finish the research, then call present_plan "
                     "with your plan.")
+        tool_input = dict(args)                      # what hooks get: Claude Code's file_path too
+        if isinstance(args.get("path"), str):
+            tool_input["file_path"] = str(self.tools.path(args["path"]))
+        blocked, why, _ = self.hook("PreToolUse", name, tool_name=name, tool_input=tool_input)
+        if blocked:
+            return f"Error: a PreToolUse hook blocked this call: {why}"
         try:
-            return fn(**args)
+            result = self.call_mcp(mcp, args) if mcp else fn(**args)
         except TypeError as e:
             self.ui_result(f"{RED}{e}{R}")
-            return f"Error: wrong arguments for {name}: {e}"
+            result = f"Error: wrong arguments for {name}: {e}"
         except KeyboardInterrupt:
             raise
         except Exception as e:  # a tool must never crash the agent
             self.ui_result(f"{RED}{type(e).__name__}: {e}{R}")
-            return f"Error: {type(e).__name__}: {e}"
+            result = f"Error: {type(e).__name__}: {e}"
+        finally:
+            self.preapproved = False
+        blocked, why, _ = self.hook("PostToolUse", name, tool_name=name, tool_input=tool_input, tool_response=result)
+        if blocked:
+            result += f"\n[tekto: a PostToolUse hook says: {why}]"
+        return result
+
+    # ---- MCP tools
+    def call_mcp(self, entry: tuple[McpServer, dict], args: dict) -> str:
+        srv, tool = entry
+        what = f"{srv.name}/{tool['name']}"
+        allow = srv.conf.get("allow")
+        if not (mcp_read_only(tool) or (not self.plan and (allow in (True, "*") or
+                                                            (isinstance(allow, list) and tool["name"] in allow)))):
+            ok, note = self.permit("mcp", what, detail=json.dumps(args, ensure_ascii=False, indent=1))
+            if not ok:
+                return note
+        sp = Spinner(what).start()
+        try:
+            res = srv.call(tool["name"], args)
+        except RuntimeError as e:
+            self.ui_result(f"{RED}{short(str(e), 100)}{R}")
+            return f"Error: {e}"
+        finally:
+            sp.stop()
+        parts = []
+        for c in res.get("content") or []:
+            t = c.get("type") if isinstance(c, dict) else None
+            if t == "text":
+                parts.append(str(c.get("text", "")))
+            elif t == "image":
+                try:
+                    parts.append(self.attach_image(base64.b64decode(c.get("data", "")), c.get("mimeType", "image/png"),
+                                                   f"{what} image"))
+                except ValueError:
+                    parts.append("[an image that could not be decoded]")
+            elif t == "resource":
+                r = c.get("resource") or {}
+                parts.append(str(r.get("text") or f"[resource {r.get('uri')} ({r.get('mimeType', 'binary')})]"))
+            elif t == "resource_link":
+                parts.append(f"[resource: {c.get('name', '')} {c.get('uri', '')}]")
+            elif t:
+                parts.append(f"[{t} content, not shown]")
+        if not parts and res.get("structuredContent") is not None:
+            parts.append(json.dumps(res["structuredContent"], ensure_ascii=False, indent=1))
+        text = clip("\n".join(parts)) or "(no output)"
+        err = bool(res.get("isError"))
+        lines = text.count("\n") + 1
+        self.ui_result((f"{RED}error: {short(text, 100)}{R}" if err else f"{lines} line{'s' if lines != 1 else ''}"))
+        return ("Error: " + text) if err else text
+
+    # ---- hooks
+    def hook(self, event: str, tool: str = "", **data) -> tuple[bool, str, str]:
+        """Run the hooks for an event: (blocked, why, context for the model). Exit 2 blocks (stderr says why),
+        exit 0 passes (stdout is context for SessionStart / UserPromptSubmit), other codes only warn."""
+        hooks = [h for h in self.hooks if h["event"] == event and hook_matches(h, tool)]
+        if not hooks:
+            return False, "", ""
+        payload = {"hook_event_name": event, "session_id": self.session_file.stem,
+                   "transcript_path": str(self.session_file), "cwd": str(self.tools.cwd), **data}
+        env = {**os.environ, "TEKTO_EVENT": event, "TEKTO_TOOL": tool, "TEKTO_CWD": str(self.tools.cwd),
+               "CLAUDE_PROJECT_DIR": str(project_root(self.tools.cwd))}
+        if (f := (data.get("tool_input") or {}).get("file_path")):
+            env["TEKTO_FILE"] = str(f)
+        blocked, why, context = False, [], []
+        for h in hooks:
+            try:
+                r = subprocess.run(["bash", "-c", h["command"]], input=json.dumps(payload, default=str),
+                                   capture_output=True, text=True, errors="replace", cwd=self.tools.cwd, env=env,
+                                   timeout=h["timeout"], start_new_session=True)
+                rc, out, err = r.returncode, r.stdout.strip(), r.stderr.strip()
+            except subprocess.TimeoutExpired:
+                rc, out, err = 1, "", f"timed out after {h['timeout']}s"
+            except OSError as e:
+                rc, out, err = 1, "", str(e)
+            if rc == 0 and out.startswith("{"):          # Claude Code's JSON answers (the common part)
+                try:
+                    j = json.loads(out)
+                except ValueError:
+                    j = None
+                if isinstance(j, dict):
+                    hso = j.get("hookSpecificOutput") or {}
+                    pd = hso.get("permissionDecision")
+                    if j.get("decision") == "block" or pd == "deny" or j.get("continue") is False:
+                        rc, err = 2, str(j.get("reason") or hso.get("permissionDecisionReason") or j.get("stopReason")
+                                         or "blocked by a hook")
+                    elif pd == "allow":
+                        self.preapproved = True
+                    out = str(hso.get("additionalContext") or "")
+            if rc == 2:
+                blocked = True
+                why.append(err or out or "blocked by a hook")
+            elif rc == 0:
+                if out:
+                    context.append(out)
+            else:
+                w(f"  {YEL}⎿  {event} hook failed (exit {rc}): {short(err or out or h['command'], cols() - 40)}{R}\n")
+        if blocked:
+            w(f"  {YEL}⎿  {event} hook: {short(' '.join(why), cols() - 30)}{R}\n")
+        return blocked, "\n".join(why), "\n".join(context)
 
     # ---- one user turn: model <-> tools until the model answers
     def turn(self, user_text: str):
+        blocked, why, ctx = self.hook("UserPromptSubmit", prompt=user_text)
+        if blocked:
+            return
+        if ctx:
+            user_text += "\n\n" + ctx
         if self.pending_context:
             user_text = "\n\n".join(self.pending_context + [user_text])
             self.pending_context = []
@@ -2593,11 +3086,18 @@ class Agent:
         self.tool_images = []
         recent: list[str] = []
         t0 = time.time()
+        stops = 0
         try:
             for _ in range(80):
                 msg = self.call_model()
                 self.messages.append(msg)
                 if not msg.get("tool_calls"):
+                    if stops < 3:                       # a Stop hook can send the model back to work (3 times at most)
+                        blocked, why, _ = self.hook("Stop", stop_hook_active=stops > 0)
+                        if blocked:
+                            stops += 1
+                            self.messages.append({"role": "user", "content": f"[tekto: a Stop hook asks you to go on: {why}]"})
+                            continue
                     break
                 for call in msg["tool_calls"]:
                     sig = call["function"]["name"] + call["function"]["arguments"]
@@ -2736,6 +3236,15 @@ class SubAgent(Agent):
         self.pending_images, self.tool_images = [], []
         self.browser = parent.browser
         self.changed = {}
+        self.hooks, self.mcp, self.session_file = parent.hooks, parent.mcp, parent.session_file
+        self.preapproved = False
+
+    def extra_schemas(self) -> list[dict]:
+        return self.mcp.schemas(read_only=True) if self.mcp else []     # only MCP tools that say they are read-only
+
+    def mcp_tool(self, name: str):
+        entry = super().mcp_tool(name)
+        return entry if entry and mcp_read_only(entry[1]) else None
 
     @property
     def mode(self):
@@ -2764,10 +3273,12 @@ class SubAgent(Agent):
     def ui_result(self, text):
         pass                                                     # the parent shows only the calls and a summary
 
-    def permit(self, kind: str, what: str) -> tuple[bool, str]:
+    def permit(self, kind: str, what: str, detail: str = "") -> tuple[bool, str]:
         if kind == "edit":
             return False, "Error: a helper can't change files."
-        ok, note = self.parent.permit(kind, what)
+        if self.preapproved:
+            return True, ""
+        ok, note = self.parent.permit(kind, what, detail)
         self.denied = self.denied or self.parent.denied
         return ok, note
 
@@ -2836,6 +3347,8 @@ HELP = f"""{B}Commands{R}
   {ACC}/mode ask|accept-edits|yolo{R}   when to ask before edits and commands
   {ACC}/plan [on|off|task]{R}  plan mode: research and present a plan, change nothing until you approve
   {ACC}/check [on|off]{R}      check files after edits (syntax + .tekto/settings.json checks); no arg lists them
+  {ACC}/hooks{R}              the hooks: your commands that run on tekto's events
+  {ACC}/mcp [tools|NAME]{R}   MCP servers, their state and tools
   {ACC}/think on|off{R}       thinking (on = better at hard tasks, off = faster)
   {ACC}/effort low|high|xhigh{R}  how long it thinks
   {ACC}/show-thinking{R}      stream the model's reasoning (toggle)
@@ -3112,6 +3625,10 @@ def command(agent: Agent, line: str) -> bool:
                                                                f"changes until you approve it{R}" if agent.plan else "") + "\n")
         if arg not in ("on", "off", ""):
             agent.turn(expand_mentions(arg, agent.tools))
+    elif cmd == "/hooks":
+        show_hooks(agent)
+    elif cmd == "/mcp":
+        show_mcp(agent, arg)
     elif cmd == "/check":
         if arg in ("on", "off"):
             agent.check = arg == "on"
@@ -3214,8 +3731,113 @@ def command(agent: Agent, line: str) -> bool:
     return True
 
 
-def repl(agent: Agent, first: str | None):
+def setup_extensions(agent: Agent, hooks: bool = True, mcp: bool = True):
+    """Load hooks and MCP servers from the settings. Those that a project brings (it may be someone else's
+    repository) run only after the user trusts them once; tekto remembers that by their content."""
+    root = project_root(agent.tools.cwd)
+    found_hooks, servers = [], {}
+    for f, d, proj in settings_files(agent.tools.cwd):
+        if hooks:
+            for h in parse_hooks(d, f):
+                found_hooks.append((h, item_hash("hook", [h["event"], h["matcher"], h["command"]]), proj))
+        if mcp and isinstance(d.get("mcpServers"), dict):
+            for name, conf in d["mcpServers"].items():
+                if isinstance(conf, dict) and not conf.get("disabled"):
+                    servers[name] = ((name, conf, f), item_hash("mcp", [name, conf]), proj)   # the project's wins
+    trusted = trusted_hashes(root)
+    new = [(f"hook {h['event']}" + (f" ({h['matcher']})" if h["matcher"] else "") + f": {h['command']}", hs)
+           for h, hs, proj in found_hooks if proj and hs not in trusted]
+    new += [(f"MCP server {n}: " + (c.get("url") or " ".join([str(c.get("command", "")), *map(str, c.get("args") or [])])), hs)
+            for (n, c, _), hs, proj in servers.values() if proj and hs not in trusted]
+    if new:
+        ok = False
+        if agent.interactive:
+            w(f"\n  {YEL}╭─ This project ({root}) sets up commands that tekto would run on its own:{R}\n")
+            for desc, _ in new:
+                w(f"  {YEL}│{R} {CYA}{cut(desc, cols() - 6)}{R}\n")
+            w(f"  {YEL}╰─{R} {B}y{R} trust them (remembered until they change)   {B}n{R} not this time\n")
+            try:
+                ok = input(f"  {YEL}›{R} ").strip().lower() in ("y", "yes")
+            except (EOFError, KeyboardInterrupt):
+                w("\n")
+            if ok:
+                add_trust(root, {hs for _, hs in new})
+        else:
+            sys.stderr.write(f"tekto: skipped {len(new)} hook(s)/MCP server(s) of this project that you haven't "
+                             "trusted yet (start tekto here interactively once to trust them)\n")
+        if not ok:
+            skip = {hs for _, hs in new}
+            found_hooks = [x for x in found_hooks if x[1] not in skip]
+            servers = {k: v for k, v in servers.items() if v[1] not in skip}
+    agent.hooks = [h for h, _, _ in found_hooks]
+    if servers:
+        agent.mcp = Mcp([McpServer(n, c, f, agent.tools.cwd) for (n, c, f), _, _ in servers.values()])
+        agent.mcp.start_all()
+        atexit.register(agent.mcp.stop_all)
+
+
+def start_session(agent: Agent, opts) -> None:
+    setup_extensions(agent, hooks=not opts.no_hooks, mcp=not opts.no_mcp)
+    if agent.interactive and (agent.hooks or agent.mcp):
+        parts = []
+        if agent.mcp:
+            parts.append(f"MCP {', '.join(s.name for s in agent.mcp.servers)} (starting)")
+        if agent.hooks:
+            parts.append(f"{len(agent.hooks)} hook{'s' if len(agent.hooks) != 1 else ''}")
+        w(f"  {GRY}{' · '.join(parts)} · /mcp, /hooks{R}\n")
+    _, _, ctx = agent.hook("SessionStart", source="resume" if opts.cont else "startup")
+    if ctx:
+        agent.pending_context.append(ctx)
+
+
+def end_session(agent: Agent):
+    agent.hook("SessionEnd", reason="exit")
+    if agent.mcp:
+        agent.mcp.stop_all()
+
+
+def show_hooks(agent: Agent):
+    if not agent.hooks:
+        w(f"{GRY}no hooks. Add them to {CONF / 'settings.json'} or <project>/.tekto/settings.json:\n"
+          f'  {{"hooks": {{"PostToolUse": [{{"matcher": "edit_file|write_file", "command": "ruff format \\"$TEKTO_FILE\\""}}]}}}}\n'
+          f"events: {', '.join(HOOK_EVENTS)}{R}\n")
+        return
+    for h in agent.hooks:
+        w(f"  {ACC}{h['event']}{R}" + (f" {GRY}[{h['matcher']}]{R}" if h["matcher"] else "")
+          + f"  {h['command']}  {GRY}({h['from']}){R}\n")
+
+
+def show_mcp(agent: Agent, arg: str):
+    if not agent.mcp:
+        w(f"{GRY}no MCP servers. Add them to {CONF / 'settings.json'}, <project>/.tekto/settings.json or "
+          f"<project>/.mcp.json:\n"
+          f'  {{"mcpServers": {{"fs": {{"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]}}}}}}{R}\n')
+        return
+    agent.mcp.wait()
+    total = 0
+    for srv in agent.mcp.servers:
+        n = sum(len(json.dumps(sc)) for sc in agent.mcp._schemas if agent.mcp.by_name[sc["function"]["name"]][0] is srv) // 3
+        total += n
+        st = f"{GRN}ready{R}" if srv.state == "ready" else f"{RED}{srv.state}{R}"
+        w(f"  {ACC}{srv.name}{R}  {st}  {GRY}{len(srv.tools)} tools · ~{human(n)} tokens · "
+          f"{srv.url or srv.conf.get('command')} · {srv.source}{R}\n")
+        if srv.error:
+            w(f"     {RED}{srv.error}{R}\n")
+        if arg in ("tools", srv.name):
+            for t in srv.tools:
+                ro = f" {GRY}(read-only){R}" if mcp_read_only(t) else ""
+                desc = cut(re.sub(r"\s+", " ", str(t.get("description", ""))), cols() - len(t["name"]) - 20)
+                w(f"     {t['name']}{ro}  {GRY}{desc}{R}\n")
+    pct = 100 * total / max(1, agent.srv.n_ctx)
+    w(f"  {GRY}MCP tools take ~{human(total)} tokens of every request ({pct:.0f}% of the context)"
+      + ("; a \"tools\" list in a server's settings keeps only the ones you need" if pct > 10 else "")
+      + f". /mcp tools lists them{R}\n")
+
+
+def repl(agent: Agent, first: str | None, opts=None):
     banner(agent)
+    if opts is not None:
+        start_session(agent, opts)
     if readline:
         hist = DATA / "history"
         hist.parent.mkdir(parents=True, exist_ok=True)
@@ -3276,6 +3898,8 @@ def main():
     ap.add_argument("--yolo", action="store_true", help="never ask (same as --mode yolo)")
     ap.add_argument("--plan", action="store_true", help="start in plan mode: research and plan, change nothing yet")
     ap.add_argument("--no-check", action="store_true", help="don't check files after edits")
+    ap.add_argument("--no-hooks", action="store_true", help="don't run hooks from the settings")
+    ap.add_argument("--no-mcp", action="store_true", help="don't start MCP servers")
     ap.add_argument("--no-think", action="store_true", help="no thinking: faster, weaker on hard tasks")
     ap.add_argument("--effort", choices=("low", "high", "xhigh"), default="high")
     ap.add_argument("--show-thinking", action="store_true")
@@ -3320,12 +3944,16 @@ def main():
     first = " ".join(a.prompt) or None
     if piped:
         first = (first or "") + f"\n\n```\n{clip(piped, 60_000)}\n```"
-    if interactive:
-        repl(agent, first)
-    else:
-        if not first:
-            sys.exit("tekto -p needs a prompt")
-        agent.turn(expand_mentions(first, agent.tools))
+    try:
+        if interactive:
+            repl(agent, first, a)
+        else:
+            if not first:
+                sys.exit("tekto -p needs a prompt")
+            start_session(agent, a)
+            agent.turn(expand_mentions(first, agent.tools))
+    finally:
+        end_session(agent)
 
 
 if __name__ == "__main__":

@@ -63,6 +63,10 @@ An example session:
   helper's short report goes into the main conversation, so a 32k context goes much further.
 - **Checks after edits.** After each edit tekto checks that the file still parses (Python, JSON, TOML, shell,
   JavaScript) and runs the project's own checks (`ruff`, `tsc`, tests…). It reports only *new* problems to the model.
+- **Hooks.** Your shell commands run on tekto's events: format after every edit, block dangerous commands, add
+  context to each prompt, get a desktop notification when tekto waits for you. Hooks written for Claude Code work too.
+- **MCP.** tekto connects to MCP servers (local programs over stdio, or URLs over HTTP) and gives their tools to the
+  model. It reads `.mcp.json`, the same file Claude Code uses.
 - **Undo.** `/undo` reverts every file change of the last turn.
 - **Guard rails for small models.** The model has to read a file before it can edit it, edits must match exactly,
   and repeated identical tool calls get flagged so it changes approach instead of looping.
@@ -124,6 +128,8 @@ tekto --logo                   # the ant
 | `/mode ask\|accept-edits\|yolo` | when tekto asks for permission |
 | `/plan [on\|off\|task]` | plan mode: research and present a plan, change nothing until you approve (no argument toggles) |
 | `/check [on\|off]` | checks after edits; without an argument it lists them |
+| `/hooks` | the configured hooks |
+| `/mcp [tools\|NAME]` | MCP servers: state, tools, how much context their tools take |
 | `/think on\|off` | thinking: better on hard tasks, or faster |
 | `/effort off\|low\|high\|xhigh` | how long the model thinks |
 | `/show-thinking` | stream the model's reasoning |
@@ -255,6 +261,77 @@ After every step that changed files, tekto checks them and adds what it finds to
 
 `/check off`, `--no-check` or `TEKTO_CHECK=off` turns checks off.
 
+### Hooks
+
+Hooks are shell commands that run on tekto's events. They go in `~/.config/tekto/settings.json` (all projects) or
+`<project>/.tekto/settings.json`:
+
+```json
+{"hooks": {
+  "PostToolUse": [{"matcher": "edit_file|write_file", "command": "ruff format \"$TEKTO_FILE\""}],
+  "PreToolUse": [{"matcher": "bash", "command": "jq -r .tool_input.command | grep -q 'git push' && { echo 'no pushing' >&2; exit 2; }; exit 0"}],
+  "Notification": [{"command": "notify-send tekto \"$(jq -r .message)\""}],
+  "Stop": [{"command": "notify-send tekto done"}]
+}}
+```
+
+| Event | When | Exit code 2 (the reason goes on stderr) |
+|---|---|---|
+| `SessionStart` | tekto starts | (stdout is added as context for the model) |
+| `UserPromptSubmit` | you send a message | the message is not sent; stdout is added as context |
+| `PreToolUse` | before a tool runs | the call is blocked, and the model is told why |
+| `PostToolUse` | after a tool ran | the reason is added to the tool result |
+| `Stop` | the model wants to end its turn | it goes on working, with the reason as instruction (3 times at most) |
+| `Notification` | tekto waits for your permission or plan approval | |
+| `SessionEnd` | tekto exits | |
+
+- **`matcher`** is a regular expression for the tool name. It also matches Claude Code's names (`Bash`, `Edit`,
+  `Write`, `Read`, …) and MCP tools (`mcp__server__tool`). Leave it out to match every tool.
+- **Input:** each hook gets the event as JSON on stdin, with Claude Code's fields: `hook_event_name`, `tool_name`,
+  `tool_input` (including `file_path`), `tool_response`, `prompt`, `cwd`, `session_id`.
+- **Environment:** `$TEKTO_EVENT`, `$TEKTO_TOOL`, `$TEKTO_FILE` and `$CLAUDE_PROJECT_DIR` are set.
+- **Exit codes:** 0 passes, 2 blocks as in the table, and anything else only shows a warning.
+- **JSON answers:** a hook can answer in Claude Code's JSON. `"decision": "block"` and
+  `"permissionDecision": "deny"` block the call, `"permissionDecision": "allow"` skips the permission question, and
+  `additionalContext` is added for the model. Claude Code's nested `{"matcher", "hooks": [{"type": "command", …}]}`
+  form works too.
+- **Timeout:** 60 s, or `timeout` per hook.
+
+### MCP servers
+
+tekto starts the MCP servers listed in `mcpServers` in `~/.config/tekto/settings.json`,
+`<project>/.tekto/settings.json` or `<project>/.mcp.json` (the format Claude Code and Claude Desktop use):
+
+```json
+{"mcpServers": {
+  "time":   {"command": "uvx", "args": ["mcp-server-time"]},
+  "github": {"type": "http", "url": "https://api.githubcopilot.com/mcp/",
+             "headers": {"Authorization": "Bearer ${GITHUB_TOKEN}"}, "tools": ["get_issue", "search_code"]},
+  "db":     {"command": "my-db-mcp", "env": {"DB_URL": "${DB_URL}"}, "allow": ["query"], "timeout": 120}
+}}
+```
+
+- **Startup:** servers start in the background as tekto starts. Their tools reach the model as
+  `mcp__server__tool` and stay fixed for the session, so the server's prompt cache keeps working.
+- **Context:** each tool's schema is part of every request. `/mcp` shows how many tokens each server's tools take.
+  `"tools": [...]` keeps only the ones you name, and `"disabled": true` turns a server off.
+- **Permissions:** tekto asks before each MCP tool call (`a` = always for that tool this session). It doesn't ask
+  for tools the server marks read-only (`readOnlyHint`), for tools listed in `"allow"` (or all of them with
+  `"allow": "*"`), or in `yolo` mode. In plan mode every tool that isn't read-only asks.
+- **Helpers:** the `task` helpers get the read-only MCP tools.
+- **Settings:** `${VAR}` and `${VAR:-default}` are filled in from the environment, so tokens stay out of the file.
+- **Transports:** stdio and streamable HTTP (`"type": "http"`, JSON or SSE answers). The old SSE-only transport,
+  OAuth, MCP prompts and MCP resources aren't supported. A server's stderr goes to
+  `~/.local/share/tekto/mcp/<name>.log`.
+
+### Trusting a project
+
+Hooks and MCP servers run commands without asking each time. A repository you clone could bring its own. So the
+first time tekto finds them in a project's `.tekto/settings.json` or `.mcp.json`, it lists them and asks whether
+to trust them. Your answer is remembered until they change (`~/.local/share/tekto/trusted.json`). In print mode,
+untrusted ones are skipped. Your own `~/.config/tekto/settings.json` is always trusted. `--no-hooks` and `--no-mcp`
+turn them off for one run.
+
 ### Options
 
 | Option | |
@@ -264,6 +341,7 @@ After every step that changed files, tekto checks them and adds what it finds to
 | `--mode MODE` / `--yolo` | permission mode |
 | `--plan` | start in plan mode |
 | `--no-check` | no checks after edits |
+| `--no-hooks` / `--no-mcp` | don't run hooks / don't start MCP servers |
 | `--no-think` | answer without thinking (faster) |
 | `--effort low\|high\|xhigh` | thinking effort |
 | `--show-thinking` | stream the reasoning |
@@ -295,7 +373,10 @@ Run `/init` and the model explores the project and writes an `AGENTS.md` for you
 | `~/.local/share/tekto/history` | input history |
 | `~/.local/share/tekto/memory/` | memories (see [Memory](#memory)) |
 | `~/.config/tekto/AGENTS.md` | global instructions (optional) |
-| `~/.config/tekto/settings.json`, `<project>/.tekto/settings.json` | checks after edits (optional) |
+| `~/.config/tekto/settings.json`, `<project>/.tekto/settings.json` | checks, hooks and MCP servers (optional) |
+| `<project>/.mcp.json` | MCP servers (shared with other tools) |
+| `~/.local/share/tekto/trusted.json` | the projects' hooks and MCP servers you trusted |
+| `~/.local/share/tekto/mcp/` | the MCP servers' logs |
 
 ## The model setup
 

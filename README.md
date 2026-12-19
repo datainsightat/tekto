@@ -452,6 +452,24 @@ That memory is lost to the CPU, and Strata keeps the model's experts in normal R
 
 The scripts never change BIOS or boot settings themselves; `install.sh` only tells you about them.
 
+## Tests
+
+```sh
+python3 -m unittest discover -s tests       # about 2 seconds, no model and no internet needed
+```
+
+The tests use only the standard library. They run tekto against a fake model server that answers from a script
+(`tests/support.py`) and a fake MCP server (`tests/fake_mcp.py`). Your own sessions, memory, settings and trusted
+projects are never touched: tekto's data and config folders point at a temporary folder. The tests cover:
+
+- the file tools and their guard rails, permissions and `/undo` (`test_tools.py`)
+- the checks after edits, including that only new problems are reported (`test_checks.py`)
+- plan mode and subagents (`test_plan_and_subagents.py`)
+- hooks and trusting a project (`test_hooks.py`)
+- the MCP client over stdio and HTTP (`test_mcp.py`)
+- the IDE's server: access rules, file limits, settings, `config.env` values and a terminal over WebSocket
+  (`test_ide.py`)
+
 ## Limits
 
 - tekto is only as good as the model behind it. A 35B MoE model at 4 bits handles everyday coding tasks well, but

@@ -2135,12 +2135,11 @@ class McpServer:
                 if not cmd:
                     raise RuntimeError("no command or url in its settings")
                 self.log.parent.mkdir(parents=True, exist_ok=True)
-                err = open(self.log, "ab")
                 env = {**os.environ, **{k: str(v) for k, v in (self.conf.get("env") or {}).items()}}
-                self.proc = subprocess.Popen([cmd, *[str(a) for a in self.conf.get("args") or []]], cwd=self.cwd,
-                                             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-                                             start_new_session=True)   # Ctrl-C in tekto must not reach it
-                err.close()
+                with open(self.log, "ab") as err:
+                    self.proc = subprocess.Popen([cmd, *[str(a) for a in self.conf.get("args") or []]], cwd=self.cwd,
+                                                 env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                                                 start_new_session=True)   # Ctrl-C in tekto must not reach it
                 threading.Thread(target=self._reader, daemon=True).start()
             init = self.request("initialize", {"protocolVersion": MCP_PROTOCOL, "capabilities": {"roots": {}},
                                                "clientInfo": {"name": APP, "version": VERSION}}, timeout=60)
@@ -2177,6 +2176,11 @@ class McpServer:
                         os.killpg(p.pid, signal.SIGKILL)
                     except OSError:
                         pass
+        if p and not p.stdin.closed:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
         with self.cv:
             self.cv.notify_all()
 
@@ -2195,6 +2199,7 @@ class McpServer:
             except ValueError:
                 continue                                  # servers sometimes print logs to stdout
             self._handle(msg)
+        p.stdout.close()
         with self.cv:
             if self.state == "ready":
                 self.state, self.error = "failed", f"the server exited (log: {self.log})"

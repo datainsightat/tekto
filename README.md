@@ -57,6 +57,12 @@ An example session:
   Markdown files you can read and edit.
 - **You stay in control.** tekto asks before every edit and every command, except read-only ones like `ls`,
   `git diff` and `rg`. Answer `y`, `a` (always) or `n`, or type what it should do instead.
+- **Plan mode.** `/plan` or `--plan`: tekto researches with read-only tools and presents a plan. Nothing changes
+  until you approve it, even in `yolo` mode.
+- **Subagents.** The `task` tool hands a research question to a helper with its own fresh context. Only the
+  helper's short report goes into the main conversation, so a 32k context goes much further.
+- **Checks after edits.** After each edit tekto checks that the file still parses (Python, JSON, TOML, shell,
+  JavaScript) and runs the project's own checks (`ruff`, `tsc`, tests…). It reports only *new* problems to the model.
 - **Undo.** `/undo` reverts every file change of the last turn.
 - **Guard rails for small models.** The model has to read a file before it can edit it, edits must match exactly,
   and repeated identical tool calls get flagged so it changes approach instead of looping.
@@ -116,6 +122,8 @@ tekto --logo                   # the ant
 | `/compact [focus]` | summarize the conversation to free context |
 | `/undo` | revert the file changes of the last turn |
 | `/mode ask\|accept-edits\|yolo` | when tekto asks for permission |
+| `/plan [on\|off\|task]` | plan mode: research and present a plan, change nothing until you approve (no argument toggles) |
+| `/check [on\|off]` | checks after edits; without an argument it lists them |
 | `/think on\|off` | thinking: better on hard tasks, or faster |
 | `/effort off\|low\|high\|xhigh` | how long the model thinks |
 | `/show-thinking` | stream the model's reasoning |
@@ -204,6 +212,49 @@ Read-only commands run without asking: `ls`, `cat`, `head`, `tail`, `wc`, `grep`
 `tree`, `stat`, `diff`, `jq`, and `git status/diff/log/show/blame` and similar. A command with redirects, `;`, `&&` or
 `$(…)` always asks. In print mode (`-p`), edits and commands are refused unless you pass `--yolo`.
 
+### Plan mode
+
+In plan mode (`/plan`, `/plan <task>`, `/mode plan` or `tekto --plan`) the model can read, search, run read-only
+commands and use helpers, but it can't edit files. Any other command asks you first, whatever the permission mode.
+When it understands the task it calls `present_plan`. Answer `y` to approve (plan mode ends and it starts work), `a`
+to approve and accept all edits, `n` to keep planning, or type what to change. In print mode, tekto prints the plan and
+stops.
+
+### Subagents
+
+For broad questions ("where is auth handled?", "which endpoints call the cache?") the model can call `task`. tekto
+then starts a helper with its own conversation and the tools `read_file`, `grep`, `glob`, `bash` and the web tools.
+The helper can't edit files, uses your permissions for commands and sites, and stops after 30 steps or at 70% of
+the context. You see each of its tool calls as one line, and the main conversation gets only its report (at most
+about 400 words).
+
+With one server slot (`-np 1`), a helper's request replaces the main conversation in the server's cache, so the next
+main step processes its prompt again. On long conversations that costs some seconds, which is why the model is told
+to use helpers for broad research, not for a single file.
+
+### Checks after edits
+
+After every step that changed files, tekto checks them and adds what it finds to the tool result:
+
+- **Built in:** does the file still parse? Python (`compile`), JSON, TOML, shell (`bash -n`), JavaScript
+  (`node --check`). An error is reported only if the file parsed before the edit.
+- **Your commands** in `<project>/.tekto/settings.json` (or `~/.config/tekto/settings.json` for all projects):
+
+  ```json
+  {"checks": [
+    {"files": "*.py", "run": "ruff check --quiet {file}"},
+    {"files": ["*.ts", "*.tsx"], "run": "npx tsc --noEmit -p .", "timeout": 120}
+  ]}
+  ```
+
+  `{file}` is the changed file. A command without it checks the whole project, once per step. Before the first
+  change in a turn, tekto runs each command once more as a baseline, and afterwards shows the model only lines
+  that are new, ignoring line numbers. Problems that were already there don't distract it.
+- Check commands follow the normal command permissions: tekto asks once per command, unless the command is
+  read-only or you are in `yolo` mode. A cloned repository can't run commands behind your back this way.
+
+`/check off`, `--no-check` or `TEKTO_CHECK=off` turns checks off.
+
 ### Options
 
 | Option | |
@@ -211,6 +262,8 @@ Read-only commands run without asking: `ls`, `cat`, `head`, `tail`, `wc`, `grep`
 | `--url URL` | model server (default: the one in `config.env`, else `http://127.0.0.1:8080`) |
 | `--api-key KEY` | for servers that want one |
 | `--mode MODE` / `--yolo` | permission mode |
+| `--plan` | start in plan mode |
+| `--no-check` | no checks after edits |
 | `--no-think` | answer without thinking (faster) |
 | `--effort low\|high\|xhigh` | thinking effort |
 | `--show-thinking` | stream the reasoning |
@@ -226,7 +279,7 @@ Read-only commands run without asking: `ls`, `cat`, `head`, `tail`, `wc`, `grep`
 Environment variables: `TEKTO_URL`, `TEKTO_API_KEY`, `TEKTO_MODE`, `TEKTO_CTX` (context size, when the server
 doesn't report it), `TEKTO_WEB` (ask/auto/off), `TEKTO_BROWSER` (path of a Chrome/Chromium, or `off`),
 `TEKTO_BROWSER_SHOW=1`, `TEKTO_SEARXNG` (URL of a SearXNG instance to search with instead of DuckDuckGo),
-`TEKTO_VISION` (1/0), `TEKTO_MEMORY=off`.
+`TEKTO_VISION` (1/0), `TEKTO_MEMORY=off`, `TEKTO_CHECK=off`.
 
 ### Project instructions
 
@@ -242,6 +295,7 @@ Run `/init` and the model explores the project and writes an `AGENTS.md` for you
 | `~/.local/share/tekto/history` | input history |
 | `~/.local/share/tekto/memory/` | memories (see [Memory](#memory)) |
 | `~/.config/tekto/AGENTS.md` | global instructions (optional) |
+| `~/.config/tekto/settings.json`, `<project>/.tekto/settings.json` | checks after edits (optional) |
 
 ## The model setup
 
